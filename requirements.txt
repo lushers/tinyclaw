@@ -1,0 +1,27 @@
+# python-claw 依赖
+
+# 核心
+pydantic>=2.0.0          # 数据验证与类型检查
+pyyaml>=6.0              # YAML 配置文件
+typing-extensions>=4.0   # override 等类型工具
+
+# LLM 集成
+openai>=1.0.0            # OpenAI / 兼容 API（Ollama、vLLM 等）
+
+# Web 服务（Phase 4 Gateway）
+fastapi>=0.100.0
+uvicorn>=0.23.0
+websockets>=11.0
+
+# CLI（Phase 5）
+click>=8.0
+pytz>=2023.3             # 时区支持（北京时间等）
+
+# 渠道适配器（Phase 3，按需安装）
+# python-telegram-bot>=20.0   # Telegram 渠道
+# httpx>=0.24.0               # Discord 渠道（原生 WS，不再依赖 discord.py）
+# slack-sdk>=3.0
+
+# 向量记忆（可选）
+# sentence-transformers>=2.0
+# numpy>=1.24

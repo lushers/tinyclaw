@@ -1,0 +1,608 @@
+"""OpenAI 兼容的 LLM 实现"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import traceback
+from typing import Any, AsyncIterator, Iterator
+
+from .base_llm import BaseLlm
+from .llm_request import LlmRequest
+from .llm_response import LlmResponse, FunctionCall
+
+
+class ThinkingFilter:
+    """流式思考内容过滤器 - 实时过滤 <think> 标签"""
+    
+    def __init__(self):
+        self.buffer = ''
+        self.in_thinking = False
+        self.thinking_content = ''
+        self.clean_content = ''
+    
+    def process_delta(self, delta: str) -> str:
+        """处理流式内容片段，过滤 thinking 内容"""
+        self.buffer += delta
+        output = ''
+        
+        while self.buffer:
+            if not self.in_thinking:
+                think_start_idx = self.buffer.find('<think>')
+                
+                if think_start_idx == -1:
+                    if len(self.buffer) > 10:
+                        output_part = self.buffer[:-7]
+                        output += output_part
+                        self.clean_content += output_part
+                        self.buffer = self.buffer[-7:]
+                    break
+                else:
+                    if think_start_idx > 0:
+                        output_part = self.buffer[:think_start_idx]
+                        output += output_part
+                        self.clean_content += output_part
+                    self.buffer = self.buffer[think_start_idx + 7:]
+                    self.in_thinking = True
+            else:
+                think_end_idx = self.buffer.find('</think>')
+                
+                if think_end_idx == -1:
+                    if len(self.buffer) > 10:
+                        thinking_part = self.buffer[:-8]
+                        self.thinking_content += thinking_part
+                        self.buffer = self.buffer[-8:]
+                    break
+                else:
+                    self.thinking_content += self.buffer[:think_end_idx]
+                    self.buffer = self.buffer[think_end_idx + 8:]
+                    self.in_thinking = False
+        
+        return output
+    
+    def finalize(self) -> tuple[str, str, str]:
+        """返回 (clean_content, thinking_content, remaining_buffer)"""
+        remaining = ''
+        
+        if self.buffer:
+            if self.in_thinking:
+                self.thinking_content += self.buffer
+            else:
+                remaining = self.buffer
+                self.clean_content += self.buffer
+            self.buffer = ''
+        
+        return self.clean_content.strip(), self.thinking_content.strip(), remaining
+
+
+class OpenAILlm(BaseLlm):
+    """
+    OpenAI 兼容的 LLM 实现
+    
+    统一接口设计（借鉴 Google ADK）：
+    - generate() 和 generate_async() 都返回生成器
+    - 通过 stream 参数区分流式/非流式
+    - 非流式只 yield 一次，流式 yield 多次
+    """
+    
+    api_base: str | None = None
+    api_key: str | None = None
+    show_thinking: bool = False
+    show_request: bool = False
+    log_level: str = "normal"  # minimal | normal | verbose
+    
+    _client: Any = None
+    
+    def model_post_init(self, __context: Any) -> None:
+        """Pydantic 初始化完成后的钩子"""
+        super().model_post_init(__context)
+        self._client = None
+    
+    @property
+    def client(self) -> Any:
+        """获取 OpenAI 客户端（懒加载）"""
+        if self._client is None:
+            from openai import OpenAI
+            self._client = OpenAI(
+                base_url=self.api_base,
+                api_key=self.api_key,
+            )
+        return self._client
+    
+    @classmethod
+    def supported_models(cls) -> list[str]:
+        return [r"gpt-.*", r"o1-.*", r"chatgpt-.*"]
+    
+    # ==================== 统一生成接口 ====================
+    
+    def generate(
+        self, 
+        request: LlmRequest, 
+        stream: bool = False,
+    ) -> Iterator[LlmResponse]:
+        """
+        同步生成（统一接口）
+        
+        - stream=False: 只 yield 一次完整响应
+        - stream=True: yield 多个增量 + 最后完整响应
+        """
+        try:
+            params = request.to_openai_format()
+            params["model"] = self.get_model(request)
+            params["stream"] = stream
+            self._normalize_params_for_model(params)
+            
+            self._log_request(params)
+            
+            if stream:
+                # 流式生成
+                stream_response = self.client.chat.completions.create(**params)
+                yield from self._process_stream(stream_response)
+            else:
+                # 非流式生成
+                response = self.client.chat.completions.create(**params)
+                result = self._parse_response(response)
+                self._log_response(result)
+                yield result
+                
+        except Exception as e:
+            yield LlmResponse.from_error(str(e))
+    
+    async def generate_async(
+        self, 
+        request: LlmRequest, 
+        stream: bool = False,
+    ) -> AsyncIterator[LlmResponse]:
+        """
+        异步生成（统一接口）
+        
+        - stream=False: 只 yield 一次完整响应
+        - stream=True: yield 多个增量 + 最后完整响应
+        """
+        try:
+            params = request.to_openai_format()
+            params["model"] = self.get_model(request)
+            params["stream"] = stream
+            self._normalize_params_for_model(params)
+            
+            self._log_request(params)
+            
+            if stream:
+                # 流式生成
+                stream_response = await asyncio.to_thread(
+                    self.client.chat.completions.create,
+                    **params
+                )
+                for response in self._process_stream(stream_response):
+                    yield response
+                    await asyncio.sleep(0)  # 让出控制权
+            else:
+                # 非流式生成
+                response = await asyncio.to_thread(
+                    self.client.chat.completions.create,
+                    **params
+                )
+                result = self._parse_response(response)
+                self._log_response(result)
+                yield result
+                
+        except Exception as e:
+            print(e)
+            print(traceback.format_exc())
+            yield LlmResponse.from_error(str(e))
+    
+    # ==================== 响应解析 ====================
+    
+    def _parse_response(self, response: Any) -> LlmResponse:
+        """解析 OpenAI 非流式响应"""
+        choice = response.choices[0]
+        message = choice.message
+        
+        raw_content = message.content or ""
+        
+        # 调试：打印原始内容以便排查
+        if self.show_request and raw_content:
+            import sys
+            print(f"\n🔍 原始响应内容（前200字）: {raw_content[:200]}", file=sys.stderr)
+        
+        # 调试：如果 raw_content 为空，打印警告
+        if not raw_content and not message.tool_calls:
+            import sys
+            print(f"\n⚠️  警告：LLM 返回空内容！", file=sys.stderr)
+            print(f"   Model: {response.model}", file=sys.stderr)
+            print(f"   Finish reason: {choice.finish_reason}", file=sys.stderr)
+            print(f"   Message: {message}", file=sys.stderr)
+        
+        clean_content, thinking = self._extract_thinking(raw_content)
+        
+        # 调试：打印 thinking 分离结果
+        if self.show_request and thinking:
+            import sys
+            print(f"🧠 Thinking 内容（前100字）: {thinking[:100]}", file=sys.stderr)
+            print(f"✨ Clean 内容（前200字）: {clean_content[:200]}", file=sys.stderr)
+        
+        function_calls = []
+        
+        # 1. 标准 OpenAI 格式的 tool_calls
+        if message.tool_calls:
+            for tc in message.tool_calls:
+                try:
+                    args = json.loads(tc.function.arguments)
+                except json.JSONDecodeError:
+                    args = {}
+                function_calls.append(FunctionCall(
+                    id=tc.id,
+                    name=tc.function.name,
+                    args=args,
+                ))
+        
+        # 2. MiniMax XML 格式的工具调用（在 content 中）
+        if not function_calls and self._has_xml_tool_calls(raw_content):
+            xml_calls = self._parse_minimax_tool_calls(raw_content)
+            function_calls.extend(xml_calls)
+            clean_content = self._remove_minimax_tool_calls(clean_content)
+        
+        return LlmResponse(
+            content=clean_content,
+            function_calls=function_calls,
+            thinking=thinking,
+            raw_content=raw_content,
+            finish_reason=choice.finish_reason,
+            model=response.model,
+            partial=False,
+            usage={
+                "prompt_tokens": response.usage.prompt_tokens if response.usage else 0,
+                "completion_tokens": response.usage.completion_tokens if response.usage else 0,
+                "total_tokens": response.usage.total_tokens if response.usage else 0,
+            } if response.usage else {},
+        )
+    
+    def _process_stream(self, stream: Any) -> Iterator[LlmResponse]:
+        """处理流式响应"""
+        full_content = ""
+        tool_calls_data: list[dict[str, Any]] = []
+        finish_reason = None
+        model_name = None
+        chunk_index = 0
+        
+        thinking_filter = ThinkingFilter()
+        
+        for chunk in stream:
+            if not chunk.choices:
+                continue
+            
+            choice = chunk.choices[0]
+            delta = choice.delta
+            
+            if chunk.model:
+                model_name = chunk.model
+            
+            # 处理内容
+            if delta.content:
+                full_content += delta.content
+                filtered_delta = thinking_filter.process_delta(delta.content)
+                
+                if self.show_thinking:
+                    yield LlmResponse.create_delta(delta.content, chunk_index)
+                elif filtered_delta:
+                    yield LlmResponse.create_delta(filtered_delta, chunk_index)
+                chunk_index += 1
+            
+            # 处理工具调用
+            if delta.tool_calls:
+                for tc in delta.tool_calls:
+                    tc_index = tc.index
+                    tc_id = tc.id
+                    tc_name = tc.function.name if tc.function else None
+                    tc_args = tc.function.arguments if tc.function else ""
+                    
+                    if tc_index < len(tool_calls_data):
+                        existing = tool_calls_data[tc_index]
+                        if tc_args:
+                            existing["arguments"] = existing.get("arguments", "") + tc_args
+                        if tc_id:
+                            existing["id"] = tc_id
+                        if tc_name:
+                            existing["name"] = tc_name
+                    else:
+                        tool_calls_data.append({
+                            "id": tc_id,
+                            "name": tc_name,
+                            "arguments": tc_args or "",
+                        })
+            
+            if choice.finish_reason:
+                finish_reason = choice.finish_reason
+        
+        # 完成过滤
+        clean_content, thinking, remaining = thinking_filter.finalize()
+        
+        if not self.show_thinking and remaining:
+            yield LlmResponse.create_delta(remaining, chunk_index)
+        
+        # 解析工具调用
+        function_calls = []
+        for tc in tool_calls_data:
+            if tc.get("name"):
+                try:
+                    args = json.loads(tc.get("arguments") or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                function_calls.append(FunctionCall(
+                    id=tc.get("id", "call_unknown"),
+                    name=tc["name"],
+                    args=args,
+                ))
+        
+        # 如果没有标准工具调用，检查 MiniMax XML 格式
+        if not function_calls and self._has_xml_tool_calls(full_content):
+            function_calls = self._parse_minimax_tool_calls(full_content)
+            clean_content = self._remove_minimax_tool_calls(clean_content)
+        
+        # 调试：如果 clean_content 为空，打印警告
+        if not clean_content and not function_calls:
+            import sys
+            print(f"\n⚠️  警告：流式 LLM 返回空内容！", file=sys.stderr)
+            print(f"   Model: {model_name or self.model}", file=sys.stderr)
+            print(f"   Finish reason: {finish_reason}", file=sys.stderr)
+            print(f"   Full content length: {len(full_content)}", file=sys.stderr)
+            print(f"   Thinking: {thinking[:100] if thinking else 'None'}...", file=sys.stderr)
+        
+        # 返回最终完整响应
+        final_response = LlmResponse(
+            content=clean_content,
+            function_calls=function_calls,
+            thinking=thinking,
+            raw_content=full_content,
+            finish_reason=finish_reason,
+            model=model_name or self.model,
+            partial=False,
+        )
+        self._log_response(final_response)
+        yield final_response
+    
+    # ==================== 辅助方法 ====================
+    
+    def _normalize_params_for_model(self, params: dict[str, Any]) -> None:
+        """
+        根据模型特性规范化请求参数。
+        Kimi/Moonshot: 仅允许 temperature=1，assistant+tool_calls 必须包含 reasoning_content。
+        """
+        model = params.get("model", "")
+        if "kimi" in model.lower() or "moonshot" in model.lower():
+            params["temperature"] = 1
+            for msg in params.get("messages", []):
+                if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                    if not (msg.get("reasoning_content") or "").strip():
+                        msg["reasoning_content"] = " "
+    
+    def _extract_thinking(self, raw_content: str) -> tuple[str, str]:
+        """提取并分离思考内容"""
+        if not raw_content:
+            return "", ""
+        
+        think_pattern = r'<think>(.*?)</think>'
+        thinking_parts = re.findall(think_pattern, raw_content, re.DOTALL)
+        clean_content = re.sub(think_pattern, '', raw_content, flags=re.DOTALL).strip()
+        thinking_content = '\n'.join(part.strip() for part in thinking_parts) if thinking_parts else ''
+        
+        return clean_content, thinking_content
+    
+    def _parse_minimax_tool_calls(self, content: str) -> list[FunctionCall]:
+        """解析 MiniMax 模型的 XML 格式工具调用"""
+        function_calls = []
+        call_index = 0
+        
+        # 格式 1: <minimax:tool_call>...</minimax:tool_call>
+        tool_call_pattern = r'<minimax:tool_call>(.*?)</minimax:tool_call>'
+        for block in re.findall(tool_call_pattern, content, re.DOTALL):
+            fc = self._parse_invoke_block(block, call_index)
+            if fc:
+                function_calls.append(fc)
+                call_index += 1
+        
+        # 格式 2 & 3: 独立的 <invoke>...</invoke>
+        remaining = re.sub(tool_call_pattern, '', content, flags=re.DOTALL)
+        invoke_pattern = r'<invoke[^>]*>(.*?)</invoke>'
+        for block in re.findall(invoke_pattern, remaining, re.DOTALL):
+            fc = self._parse_invoke_block(block, call_index)
+            if fc:
+                function_calls.append(fc)
+                call_index += 1
+        
+        return function_calls
+    
+    def _parse_invoke_block(self, block: str, index: int) -> FunctionCall | None:
+        """解析单个 invoke 块"""
+        # 格式 A: <invoke name="tool_name"><parameter name="...">...</parameter></invoke>
+        invoke_name_match = re.search(r'<invoke\s+name="([^"]+)"', block)
+        if invoke_name_match:
+            func_name = invoke_name_match.group(1)
+            param_pattern = r'<parameter\s+name="([^"]+)"[^>]*>(.*?)</parameter>'
+            params = re.findall(param_pattern, block, re.DOTALL)
+            args = {name: value.strip() for name, value in params}
+            return FunctionCall(id=f"call_minimax_{index}", name=func_name, args=args)
+        
+        # 格式 B: <invoke><tool_name><param1>value1</param1></tool_name></invoke>
+        tool_match = re.search(r'<(\w+)>(.*?)</\1>', block, re.DOTALL)
+        if tool_match:
+            func_name = tool_match.group(1)
+            inner_content = tool_match.group(2)
+            
+            args = {}
+            param_matches = re.findall(r'<(\w+)>(.*?)</\1>', inner_content, re.DOTALL)
+            for param_name, param_value in param_matches:
+                args[param_name] = param_value.strip()
+            
+            # 特殊处理: transfer_to_agent 的参数映射
+            if func_name == 'transfer_to_agent':
+                if 'agent' in args:
+                    args['agent_name'] = args.pop('agent')
+                if 'args' in args:
+                    args_content = args.pop('args')
+                    nested = re.findall(r'<(\w+)>(.*?)</\1>', args_content, re.DOTALL)
+                    if nested:
+                        for param_name, param_value in nested:
+                            args[param_name] = param_value.strip()
+                    else:
+                        args['reason'] = args_content.strip()
+            
+            return FunctionCall(id=f"call_minimax_{index}", name=func_name, args=args)
+        
+        return None
+    
+    def _has_xml_tool_calls(self, content: str) -> bool:
+        """检查内容是否包含 XML 格式的工具调用"""
+        return '<minimax:tool_call>' in content or '<invoke>' in content or '<invoke ' in content
+    
+    def _remove_minimax_tool_calls(self, content: str) -> str:
+        """从 content 中移除 MiniMax XML 格式的工具调用"""
+        clean = re.sub(r'<minimax:tool_call>.*?</minimax:tool_call>', '', content, flags=re.DOTALL)
+        clean = re.sub(r'<invoke[^>]*>.*?</invoke>', '', clean, flags=re.DOTALL)
+        return clean.strip()
+    
+    # ==================== 日志 ====================
+    
+    def _log_request(self, params: dict[str, Any]) -> None:
+        """打印 API 请求详情"""
+        if not self.show_request:
+            return
+        
+        level = self.log_level
+        
+        if level == "minimal":
+            tools = params.get("tools", [])
+            tool_names = [t.get("function", {}).get("name", "?") for t in tools]
+            msgs = params.get("messages", [])
+            last_user = next((m["content"][:50] for m in reversed(msgs) if m.get("role") == "user"), "")
+            print(f"📤 INPUT | model={params.get('model')} | stream={params.get('stream')} | tools={tool_names} | user=\"{last_user}...\"")
+            return
+        
+        print("\n" + "=" * 60)
+        print("📤 LLM INPUT")
+        print("=" * 60)
+        print(f"🤖 Model: {params.get('model', 'N/A')} | Stream: {params.get('stream', False)}")
+        
+        tools = params.get("tools", [])
+        if tools:
+            tool_names = [t.get("function", {}).get("name", "?") for t in tools]
+            print(f"🔧 Tools: {tool_names}")
+            
+            if level == "verbose":
+                for t in tools:
+                    func = t.get("function", {})
+                    func_params = func.get("parameters", {})
+                    print(f"   📌 {func.get('name')}: {func.get('description', '')[:60]}...")
+                    if func_params.get("properties"):
+                        print(f"      参数: {list(func_params['properties'].keys())}")
+        
+        messages = params.get("messages", [])
+        print(f"\n📝 Messages ({len(messages)}):")
+        
+        for i, msg in enumerate(messages):
+            role = msg.get("role", "unknown")
+            content = msg.get("content", "")
+            tool_calls = msg.get("tool_calls", [])
+            
+            if level == "normal":
+                if role == "system":
+                    preview = str(content).replace('\n', ' ')[:]
+                    print(f"  [{i+1}] SYSTEM: {preview}...")
+                elif role == "user":
+                    print(f"  [{i+1}] USER: {content}")
+                elif role == "assistant":
+                    if tool_calls:
+                        tc_names = [tc.get("function", {}).get("name", "?") for tc in tool_calls]
+                        print(f"  [{i+1}] ASSISTANT: [调用工具: {tc_names}]")
+                    else:
+                        preview = str(content).replace('\n', ' ')[:]
+                        print(f"  [{i+1}] ASSISTANT: {preview}...")
+                elif role == "tool":
+                    result = str(content)[:100]
+                    print(f"  [{i+1}] TOOL: {result}...")
+            else:
+                print(f"\n  [{i+1}] 【{role.upper()}】")
+                if role == "assistant" and tool_calls:
+                    if content:
+                        for line in str(content).split('\n'):
+                            print(f"      {line}")
+                    print("      🔧 工具调用:")
+                    for tc in tool_calls:
+                        func = tc.get("function", {})
+                        print(f"         → {func.get('name')}({func.get('arguments', '{}')})")
+                elif role == "tool":
+                    print(f"      (call_id: {msg.get('tool_call_id', '')})")
+                    print(f"      {content}")
+                else:
+                    if content:
+                        for line in str(content).split('\n'):
+                            print(f"      {line}")
+        
+        print("=" * 60)
+    
+    def _log_response(self, response: 'LlmResponse') -> None:
+        """打印 API 响应详情"""
+        if not self.show_request:
+            return
+        
+        level = self.log_level
+        
+        if level == "minimal":
+            content_preview = str(response.content or "").replace('\n', ' ')[:50]
+            tool_names = [fc.name for fc in response.function_calls] if response.function_calls else []
+            if tool_names:
+                print(f"📥 OUTPUT | tools={tool_names} | content=\"{content_preview}...\"")
+            else:
+                print(f"📥 OUTPUT | content=\"{content_preview}...\"")
+            return
+        
+        print("\n" + "=" * 60)
+        print("📥 LLM OUTPUT")
+        print("=" * 60)
+        
+        if level == "verbose":
+            print(f"🤖 Model: {response.model} | Finish: {response.finish_reason}")
+        
+        if response.thinking:
+            if self.show_thinking:
+                if level == "verbose":
+                    print(f"\n💭 Thinking:")
+                    for line in response.thinking.split('\n'):
+                        print(f"    {line}")
+                else:
+                    thinking_preview = response.thinking.replace('\n', ' ')[:100]
+                    print(f"💭 Thinking: {thinking_preview}...")
+            else:
+                print(f"💭 Thinking: (已隐藏)")
+        
+        if response.content:
+            print(f"\n📝 Content:")
+            if level == "verbose":
+                for line in response.content.split('\n'):
+                    print(f"    {line}")
+            else:
+                content = response.content.strip()
+                if len(content) > 200:
+                    print(f"    {content[:]}...")
+                    print(f"    (共 {len(content)} 字符)")
+                else:
+                    print(f"    {content}")
+        
+        if response.function_calls:
+            print(f"\n🔧 Tool Calls:")
+            for fc in response.function_calls:
+                if level == "verbose":
+                    print(f"    📌 {fc.name}")
+                    print(f"       ID: {fc.id}")
+                    print(f"       Args: {json.dumps(fc.args, ensure_ascii=False)}")
+                else:
+                    args_str = json.dumps(fc.args, ensure_ascii=False)
+                    if len(args_str) > 60:
+                        args_str = args_str[:] + "..."
+                    print(f"    → {fc.name}({args_str})")
+        
+        if level == "verbose" and response.usage:
+            print(f"\n📊 Usage: prompt={response.usage.get('prompt_tokens', 'N/A')} | completion={response.usage.get('completion_tokens', 'N/A')} | total={response.usage.get('total_tokens', 'N/A')}")
+        
+        print("=" * 60 + "\n")

@@ -1,0 +1,65 @@
+# python-claw 配置文件
+# 运行 `python -m claw gateway` 或 `claw gateway` 即可启动服务
+
+# ========== LLM API 配置 ==========
+llm:
+  api_base: ""
+  api_key: ""
+  model: ""
+  temperature: 1
+  max_tokens: 1024
+  timeout: 60.0
+
+# ========== Runner 运行时配置 ==========
+runner:
+  show_thinking: true
+  show_request: true
+  max_iterations: 10
+
+# ========== Agent 配置 ==========
+# gateway 命令自动创建此 Agent，作为所有渠道消息的默认处理者
+agent:
+  name: "claw"
+  # instruction: |          # 不填则使用内置默认 instruction（推荐综合助手场景）
+  #   你是 Claw，...
+
+  # 工具开关（不填则使用下方括号内的默认值）
+  tools:
+    web_search: true   # [默认 true]  搜索引擎
+    web_fetch:  true   # [默认 true]  读取网页内容
+    bash:       false  # [默认 false] 执行 shell 命令（⚠️ 有安全风险，谨慎开启）
+    file_read:  true  # [默认 false] 读取服务器本地文件
+    file_write: true  # [默认 false] 写入服务器本地文件
+
+# ========== 渠道配置 ==========
+# `claw gateway` 命令会读取此节，按需加载渠道
+# Token 也可以通过环境变量传入（优先级更高）：
+#   DISCORD_BOT_TOKEN  TELEGRAM_BOT_TOKEN
+channels:
+  discord:
+    enabled: false                     # 改为 true 启用
+    token: ""               # Bot Token（不含 "Bot " 前缀），或设置环境变量 DISCORD_BOT_TOKEN
+    account_id: "claw_bot"
+    command_prefix: "!"                # 触发前缀（或 @mention 触发）
+    allowlist:
+      - "*"                            # "*" 允许所有用户；或填具体 Discord user_id
+    # intents: 37377                   # 可选，默认已覆盖所需 intents（一般不需要改）
+    # gateway_url: "wss://gateway.discord.gg/?v=10&encoding=json"  # 可选，一般不需要改
+
+  telegram:
+    enabled: false                     # 改为 true 启用
+    token: "123456:ABC-xyz..."         # 或设置环境变量 TELEGRAM_BOT_TOKEN
+    account_id: "claw_bot"
+    allowlist:
+      - "*"                            # "*" 允许所有用户；或填具体 Telegram user_id
+
+# ========== 网关配置 ==========
+gateway:
+  # host: "127.0.0.1"       # 监听地址（对外服务改为 "0.0.0.0"）
+  host: "0.0.0.0"
+  port: 18789             # HTTP/WS 端口
+  mode: "bus"             # bus（推荐，MessageBus 解耦）或 callback（旧版兼容）
+  db: "./sessions.db"     # SQLite 会话数据库路径
+  send_tool_hints: true   # 向用户发送工具调用提示消息
+  send_progress: false    # 向用户发送中间进度消息（通常关闭）
+
