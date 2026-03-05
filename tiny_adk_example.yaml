@@ -1,5 +1,18 @@
-# python-claw 配置文件
+# tiny-claw 配置文件
 # 运行 `python -m claw gateway` 或 `claw gateway` 即可启动服务
+
+# ========== 工作空间配置 ==========
+# 所有文件操作（read_file/write_file/edit_file）和 bash 命令均在此目录下执行
+# 环境变量 CLAW_WORKSPACE 优先级更高
+workspace:
+  path: "./workspace"     # 相对于启动目录的路径（会自动创建）
+
+# ========== 搜索 API 配置 ==========
+# web_search 工具使用，优先级：Brave > Tavily
+# 同名环境变量（BRAVE_API_KEY / TAVILY_API_KEY）优先级更高
+search:
+  brave_api_key: ""       # https://brave.com/search/api/ 申请免费 Key
+  tavily_api_key: ""      # https://tavily.com/ 申请免费 Key
 
 # ========== LLM API 配置 ==========
 llm:
@@ -25,11 +38,39 @@ agent:
 
   # 工具开关（不填则使用下方括号内的默认值）
   tools:
-    web_search: true   # [默认 true]  搜索引擎
+    web_search: true   # [默认 true]  搜索引擎（需配置 BRAVE_API_KEY 或 TAVILY_API_KEY）
     web_fetch:  true   # [默认 true]  读取网页内容
+    message:    true   # [默认 true]  LLM 主动发送中间消息
     bash:       false  # [默认 false] 执行 shell 命令（⚠️ 有安全风险，谨慎开启）
-    file_read:  true  # [默认 false] 读取服务器本地文件
-    file_write: true  # [默认 false] 写入服务器本地文件
+    file_read:  true   # [默认 false] 读取 workspace 内文件
+    file_write: true   # [默认 false] 写入 workspace 内文件
+    edit_file:  true   # [默认 false] 编辑 workspace 内文件
+    list_files: true   # [默认 false] 列出 workspace 目录内容
+
+# ========== Skills 配置 ==========
+# Skill 是给 Agent 读的 Markdown 知识文档，存放于 {workspace}/skills/ 或内置目录
+skills:
+  enabled: true
+  active: []           # 额外激活的 skill 名称（always: true 的 skill 自动激活）
+  # active:
+  #   - coding         # 代码开发 skill
+  #   - web            # 网络搜索 skill（需配置搜索 API Key）
+
+# ========== MCP 服务器配置 ==========
+# 通过 MCP 协议动态接入外部工具
+mcp:
+  tool_timeout: 30     # MCP 工具调用超时（秒）
+  servers: []          # MCP 服务器列表，示例：
+  # servers:
+  #   - name: github
+  #     type: stdio
+  #     command: npx
+  #     args: ["-y", "@modelcontextprotocol/server-github"]
+  #     env:
+  #       GITHUB_TOKEN: "ghp_..."
+  #   - name: myservice
+  #     type: http
+  #     url: "http://localhost:3000/mcp"
 
 # ========== 渠道配置 ==========
 # `claw gateway` 命令会读取此节，按需加载渠道

@@ -1,8 +1,10 @@
 """
 claw/tools/builtin/web_tools.py - 网络工具
 
-web_search  搜索网页（默认 DuckDuckGo，无需 API Key；
-            设置 TAVILY_API_KEY 则自动切换到 Tavily 提高质量）
+web_search  搜索网页
+  优先级：Brave Search API (BRAVE_API_KEY) > Tavily (TAVILY_API_KEY)
+  两者均未配置时返回带配置说明的错误信息。
+
 web_fetch   获取网页内容并提取文本
 
 依赖：httpx（pip install httpx）
@@ -25,16 +27,18 @@ _TIMEOUT = 15.0
 MAX_FETCH_CHARS = 20_000
 MAX_SEARCH_RESULTS = 5
 
+_NO_SEARCH_KEY_MSG = """\
+Error: no search API key configured.
+Please set one of:
+  BRAVE_API_KEY   – get a free key at https://brave.com/search/api/
+  TAVILY_API_KEY  – get a free key at https://tavily.com/
+Then restart the gateway."""
+
 
 def _strip_html(text: str) -> str:
-    """简单 HTML → 纯文本（不引入 BeautifulSoup 依赖）。"""
-    # 移除 script/style 块
     text = re.sub(r"<(script|style)[^>]*>.*?</\1>", " ", text, flags=re.DOTALL | re.IGNORECASE)
-    # 移除标签
     text = re.sub(r"<[^>]+>", " ", text)
-    # 解码 HTML 实体
     text = html.unescape(text)
-    # 合并空白
     text = re.sub(r"\s+", " ", text).strip()
     return text
 
@@ -60,11 +64,53 @@ class WebSearchTool(BaseTool):
         except ImportError:
             return "Error: httpx not installed. Run: pip install httpx"
 
-        # 优先使用 Tavily（质量更好），回退到 DuckDuckGo
+        brave_key = os.environ.get("BRAVE_API_KEY", "")
         tavily_key = os.environ.get("TAVILY_API_KEY", "")
+
+        if brave_key:
+            return await self._search_brave(query, max_results, brave_key)
         if tavily_key:
             return await self._search_tavily(query, max_results, tavily_key)
-        return await self._search_ddg(query, max_results)
+        return _NO_SEARCH_KEY_MSG
+
+    # ── Brave Search ─────────────────────────────────────────────────────────
+
+    async def _search_brave(self, query: str, max_results: int, api_key: str) -> str:
+        import httpx
+
+        try:
+            async with httpx.AsyncClient(timeout=_TIMEOUT) as client:
+                resp = await client.get(
+                    "https://api.search.brave.com/res/v1/web/search",
+                    params={"q": query, "count": max_results, "text_decorations": False},
+                    headers={"Accept": "application/json", "X-Subscription-Token": api_key},
+                )
+                resp.raise_for_status()
+                data = resp.json()
+
+            results = data.get("web", {}).get("results", [])
+            if not results:
+                return f"No results found for: {query}"
+
+            lines = [f"Search results for: {query}\n"]
+            for i, r in enumerate(results[:max_results], 1):
+                lines.append(f"{i}. {r.get('title', 'No title')}")
+                lines.append(f"   URL: {r.get('url', '')}")
+                desc = r.get("description", "")
+                if desc:
+                    lines.append(f"   {desc[:300]}")
+                lines.append("")
+            return "\n".join(lines)
+
+        except Exception as exc:
+            logger.warning("Brave search failed: %s", exc)
+            tavily_key = os.environ.get("TAVILY_API_KEY", "")
+            if tavily_key:
+                logger.info("Falling back to Tavily")
+                return await self._search_tavily(query, max_results, tavily_key)
+            return f"Error: Brave search failed: {exc}"
+
+    # ── Tavily ───────────────────────────────────────────────────────────────
 
     async def _search_tavily(self, query: str, max_results: int, api_key: str) -> str:
         import httpx
@@ -95,59 +141,7 @@ class WebSearchTool(BaseTool):
             return "\n".join(lines)
 
         except Exception as exc:
-            logger.warning(f"Tavily search failed: {exc}, falling back to DDG")
-            return await self._search_ddg(query, max_results)
-
-    async def _search_ddg(self, query: str, max_results: int) -> str:
-        """DuckDuckGo Lite (HTML scraping, no API key)."""
-        import httpx
-
-        try:
-            async with httpx.AsyncClient(
-                timeout=_TIMEOUT,
-                follow_redirects=True,
-                headers={"User-Agent": "Mozilla/5.0 (compatible; ClawBot/1.0)"},
-            ) as client:
-                resp = await client.get(
-                    "https://lite.duckduckgo.com/lite/",
-                    params={"q": query},
-                )
-                resp.raise_for_status()
-                body = resp.text
-
-            # 从 DuckDuckGo Lite 提取结果（结构化 HTML）
-            results = self._parse_ddg_lite(body, max_results)
-            if not results:
-                return f"No results found for: {query}"
-
-            lines = [f"Search results for: {query}\n"]
-            for i, (title, url, snippet) in enumerate(results, 1):
-                lines.append(f"{i}. {title}")
-                lines.append(f"   URL: {url}")
-                if snippet:
-                    lines.append(f"   {snippet[:250]}")
-                lines.append("")
-            return "\n".join(lines)
-
-        except Exception as exc:
-            return f"Error searching: {exc}"
-
-    @staticmethod
-    def _parse_ddg_lite(html_text: str, max_results: int) -> list[tuple[str, str, str]]:
-        results = []
-        # DDG Lite 将链接放在 <a class="result-link"> 里
-        links = re.findall(
-            r'<a[^>]+class="result-link"[^>]+href="([^"]+)"[^>]*>(.*?)</a>',
-            html_text, re.DOTALL
-        )
-        snippets = re.findall(
-            r'<td[^>]+class="result-snippet"[^>]*>(.*?)</td>',
-            html_text, re.DOTALL
-        )
-        for i, (url, title) in enumerate(links[:max_results]):
-            snippet = _strip_html(snippets[i]) if i < len(snippets) else ""
-            results.append((_strip_html(title), url, snippet))
-        return results
+            return f"Error: Tavily search failed: {exc}"
 
     def to_function_declaration(self) -> dict:
         return {
@@ -194,6 +188,7 @@ class WebFetchTool(BaseTool):
             async with httpx.AsyncClient(
                 timeout=_TIMEOUT,
                 follow_redirects=True,
+                max_redirects=5,
                 headers={"User-Agent": "Mozilla/5.0 (compatible; ClawBot/1.0)"},
             ) as client:
                 resp = await client.get(url)

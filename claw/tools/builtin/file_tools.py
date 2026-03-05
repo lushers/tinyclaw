@@ -11,6 +11,7 @@ list_files  列出目录内容
 
 from __future__ import annotations
 
+import difflib
 import os
 from pathlib import Path
 from typing import Optional
@@ -168,7 +169,7 @@ class EditFileTool(BaseTool):
             original = p.read_text(encoding="utf-8")
             count = original.count(old_string)
             if count == 0:
-                return f"Error: old_string not found in {path_str}"
+                return self._not_found_message(old_string, original, path_str)
             if count > 1:
                 return (
                     f"Error: old_string matches {count} locations. "
@@ -182,6 +183,45 @@ class EditFileTool(BaseTool):
             return f"Error: {exc}"
         except Exception as exc:
             return f"Error editing {path_str}: {exc}"
+
+    @staticmethod
+    def _not_found_message(old_string: str, content: str, path: str) -> str:
+        """当 old_string 未找到时，用 difflib 找最相似段落提示 LLM 自我修正。"""
+        old_lines = old_string.splitlines()
+        content_lines = content.splitlines()
+        window = len(old_lines) or 1
+
+        best_ratio = 0.0
+        best_start = 0
+        for i in range(max(1, len(content_lines) - window + 1)):
+            chunk = content_lines[i : i + window]
+            ratio = difflib.SequenceMatcher(None, old_lines, chunk).ratio()
+            if ratio > best_ratio:
+                best_ratio = ratio
+                best_start = i
+
+        if best_ratio > 0.4:
+            best_chunk = content_lines[best_start : best_start + window]
+            diff_lines = list(
+                difflib.unified_diff(
+                    best_chunk,
+                    old_lines,
+                    fromfile=f"{path} (closest match, similarity {best_ratio:.0%})",
+                    tofile="your old_string",
+                    lineterm="",
+                )
+            )
+            diff_text = "\n".join(diff_lines[:40])
+            return (
+                f"Error: old_string not found in {path}.\n"
+                f"Closest match (similarity {best_ratio:.0%}) differs:\n"
+                f"```diff\n{diff_text}\n```\n"
+                "Adjust old_string to match the file exactly, then retry."
+            )
+        return (
+            f"Error: old_string not found in {path} and no similar content found. "
+            "Use read_file to inspect the current content first."
+        )
 
     def to_function_declaration(self) -> dict:
         return {

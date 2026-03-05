@@ -19,6 +19,7 @@ import logging
 from typing import TYPE_CHECKING, Optional
 
 from claw.channels.base import InboundMessage, OutboundMessage
+from claw.tools.builtin.message_tool import set_reply_fn, _active_reply_fn
 from tiny_adk import EventType, SessionService
 from claw.routing.session_key import SessionKey
 
@@ -121,6 +122,21 @@ class Dispatcher:
             except Exception as e:
                 logger.debug("[Dispatcher] send_typing 失败（忽略）: %s", e)
 
+        # 注入 MessageTool 回调：让 Agent 可通过 message 工具主动推送消息
+        async def _push_message(content: str) -> None:
+            outbound = OutboundMessage(
+                peer_id=message.peer_id,
+                text=content,
+                channel_id=message.channel_id,
+                is_progress=True,
+            )
+            if bus is not None:
+                await bus.publish_outbound(outbound)
+            else:
+                await channel.send(outbound)
+
+        _reply_token = set_reply_fn(_push_message)
+
         reply_parts: list[str] = []
         try:
             async for event in runner.run_async(user_id, session_id, message.text):
@@ -157,6 +173,8 @@ class Dispatcher:
 
         except Exception as e:
             logger.error("[Dispatcher] 处理 %s 时出错: %s", key, e, exc_info=True)
+        finally:
+            _active_reply_fn.reset(_reply_token)
 
     # ==================== 总线模式（新增接口） ====================
 

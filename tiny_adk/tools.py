@@ -63,6 +63,47 @@ class BaseTool(BaseModel):
             'description': self.description,
         }
 
+    def validate_args(self, args: dict[str, Any]) -> str | None:
+        """
+        根据工具的 JSON Schema 验证参数。
+        返回 None 表示验证通过；返回错误字符串表示验证失败。
+        """
+        try:
+            decl = self.to_function_declaration()
+            schema = decl.get("parameters", {})
+            if not isinstance(schema, dict):
+                return None
+            properties: dict = schema.get("properties", {})
+            required: list = schema.get("required", [])
+
+            # 检查必填参数
+            for param in required:
+                if param not in args or args[param] is None:
+                    return f"Missing required parameter: '{param}'"
+
+            # 检查已传参数的类型
+            _type_map: dict[str, type | tuple] = {
+                "string": str,
+                "integer": int,
+                "number": (int, float),
+                "boolean": bool,
+                "array": list,
+                "object": dict,
+            }
+            for name, val in args.items():
+                if name not in properties or val is None:
+                    continue
+                expected = properties[name].get("type")
+                py_type = _type_map.get(expected) if expected else None
+                if py_type and not isinstance(val, py_type):
+                    return (
+                        f"Parameter '{name}' should be {expected}, "
+                        f"got {type(val).__name__}"
+                    )
+        except Exception:
+            pass  # 验证本身不应中断工具调用
+        return None
+
 
 class Tool(BaseTool):
     """

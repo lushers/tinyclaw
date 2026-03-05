@@ -222,6 +222,29 @@ async def _run_gateway(
 
     cfg = _load_yaml_config(config_path)
 
+    # ── Workspace ─────────────────────────────────────────────────
+    ws_cfg = cfg.get("workspace", {})
+    ws_path_str = (
+        os.environ.get("CLAW_WORKSPACE")
+        or ws_cfg.get("path", "./workspace")
+    )
+    workspace = Path(ws_path_str).resolve()
+    workspace.mkdir(parents=True, exist_ok=True)
+    os.environ["CLAW_WORKSPACE"] = str(workspace)
+    click.echo(f"    工作目录  : {workspace}")
+
+    # ── Search API Keys（env 优先，yaml 兜底）────────────────────
+    search_cfg = cfg.get("search", {})
+    _brave_key = os.environ.get("BRAVE_API_KEY") or search_cfg.get("brave_api_key", "")
+    _tavily_key = os.environ.get("TAVILY_API_KEY") or search_cfg.get("tavily_api_key", "")
+    if _brave_key:
+        os.environ["BRAVE_API_KEY"] = _brave_key
+    if _tavily_key:
+        os.environ["TAVILY_API_KEY"] = _tavily_key
+
+    _search_backend = "Brave" if _brave_key else ("Tavily" if _tavily_key else "未配置")
+    click.echo(f"    搜索后端  : {_search_backend}")
+
     # ── LLM & Agent ──────────────────────────────────────────────
     llm_cfg = cfg.get("llm", {})
     api_key = os.environ.get("TINY_ADK_API_KEY") or llm_cfg.get("api_key", "EMPTY")
@@ -238,10 +261,13 @@ async def _run_gateway(
     )
 
     agent_cfg = cfg.get("agent", {})
+    skills_cfg = cfg.get("skills", {})
     agent = _build_gateway_agent(
         llm=llm,
         agent_cfg=agent_cfg,
         max_iterations=cfg.get("runner", {}).get("max_iterations", 10),
+        workspace=workspace,
+        skills_cfg=skills_cfg,
     )
 
     # ── Session & Runner ──────────────────────────────────────────
@@ -257,6 +283,25 @@ async def _run_gateway(
     final_mode = mode or gw_cfg.get("mode", "bus")
     send_tool_hints = gw_cfg.get("send_tool_hints", True)
     send_progress = gw_cfg.get("send_progress", False)
+
+    # ── MCP 服务器连接（可选）────────────────────────────────────
+    mcp_servers: list[dict] = cfg.get("mcp", {}).get("servers", [])
+    if mcp_servers:
+        from contextlib import AsyncExitStack
+        _mcp_stack = AsyncExitStack()
+        try:
+            from claw.tools.mcp import connect_mcp_servers
+            mcp_tools = await connect_mcp_servers(
+                mcp_servers, _mcp_stack,
+                tool_timeout=cfg.get("mcp", {}).get("tool_timeout", 30),
+            )
+            if mcp_tools:
+                agent.tools = list(agent.tools or []) + mcp_tools
+                click.echo(f"    MCP 工具  : {len(mcp_tools)} 个（来自 {len(mcp_servers)} 个服务器）")
+        except ImportError as exc:
+            click.echo(f"⚠️  MCP 跳过（{exc}）")
+        except Exception as exc:
+            click.echo(f"⚠️  MCP 连接失败: {exc}")
 
     # ── Channels ──────────────────────────────────────────────────
     channels_cfg: dict[str, Any] = cfg.get("channels", {})
@@ -286,10 +331,12 @@ async def _run_gateway(
         click.echo("⚠️  没有渠道成功加载（检查 token 和依赖是否安装）")
         return
 
+    tool_names = [t.name for t in (agent.tools or [])]
     click.echo(f"🚀  claw gateway 启动中（模式={final_mode}）")
     click.echo(f"    模型    : {model_name}")
     click.echo(f"    渠道    : {', '.join(enabled)}")
     click.echo(f"    监听    : http://{final_host}:{final_port}")
+    click.echo(f"    工具    : {', '.join(tool_names) or '（无）'}")
     click.echo(f"    tool hints : {send_tool_hints}  progress : {send_progress}")
     click.echo("")
 
@@ -361,36 +408,66 @@ def get_time_context() -> str:
     )
 
 
-def _build_gateway_agent(llm: Any, agent_cfg: dict, max_iterations: int) -> Any:
+def _build_gateway_agent(
+    llm: Any,
+    agent_cfg: dict,
+    max_iterations: int,
+    workspace: Path | None = None,
+    skills_cfg: dict | None = None,
+) -> Any:
     """
     构建 gateway 默认 Agent。
 
-    根据 yaml agent.tools 节按需注册工具：
-      web_search: true   搜索引擎（默认开启）
-      web_fetch:  true   网页内容读取（默认开启）
-      bash:       false  执行 shell 命令（默认关闭，有安全风险）
-      file_read:  false  读取本地文件（默认关闭）
-      file_write: false  写入本地文件（默认关闭）
+    工具开关（yaml agent.tools 节）：
+      web_search: true    搜索引擎（默认开启）
+      web_fetch:  true    网页内容读取（默认开启）
+      message:    true    主动发送消息（默认开启）
+      bash:       false   执行 shell 命令（默认关闭，有安全风险）
+      file_read:  false   读取本地文件（默认关闭）
+      file_write: false   写入本地文件（默认关闭）
+      edit_file:  false   编辑本地文件（默认关闭）
+      list_files: false   列出目录内容（默认关闭）
     """
     from claw import LlmAgent
-    from claw.tools.builtin import web_search, web_fetch, bash, read_file, write_file
+    from claw.tools.builtin import (
+        web_search, web_fetch, bash,
+        read_file, write_file, edit_file, list_files,
+        message,
+    )
 
     tools_cfg: dict[str, bool] = agent_cfg.get("tools", {})
 
-    # 默认开启对话类 / 信息检索工具，关闭有副作用的工具
     enabled_tools = []
     if tools_cfg.get("web_search", True):
         enabled_tools.append(web_search)
     if tools_cfg.get("web_fetch", True):
         enabled_tools.append(web_fetch)
+    if tools_cfg.get("message", True):
+        enabled_tools.append(message)
     if tools_cfg.get("bash", False):
         enabled_tools.append(bash)
     if tools_cfg.get("file_read", False):
         enabled_tools.append(read_file)
     if tools_cfg.get("file_write", False):
         enabled_tools.append(write_file)
+    if tools_cfg.get("edit_file", False):
+        enabled_tools.append(edit_file)
+    if tools_cfg.get("list_files", False):
+        enabled_tools.append(list_files)
 
+    # ── Skills context（Level 1 摘要 + always skills 全文）────────────────────
     instruction = agent_cfg.get("instruction") or _load_system_prompt()
+
+    try:
+        from claw.skills import SkillsLoader
+        loader = SkillsLoader(workspace=workspace)
+        enabled_skills: list[str] = (skills_cfg or {}).get("active", [])
+        skill_context = loader.build_instruction_context(enabled_skills or None)
+        if skill_context:
+            instruction = instruction + "\n\n" + skill_context
+    except Exception as exc:
+        logging.getLogger(__name__).debug("Skills loading skipped: %s", exc)
+
     instruction = instruction + "\n" + get_time_context()
 
     return LlmAgent(

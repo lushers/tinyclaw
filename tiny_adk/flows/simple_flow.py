@@ -540,7 +540,23 @@ class SimpleFlow(BaseFlow):
                         )
                         return
                 
-                # 执行工具
+                # 执行工具（先做参数验证）
+                if hasattr(tool, 'validate_args'):
+                    validation_error = tool.validate_args(call_args)
+                    if validation_error:
+                        yield Event(
+                            event_type=EventType.TOOL_RESPONSE,
+                            content={
+                                'call_id': call_id,
+                                'name': call_name,
+                                'result': (
+                                    f"Error: {validation_error}\n"
+                                    "[Analyze the error above and try a different approach.]"
+                                ),
+                            },
+                        )
+                        return
+
                 context = self._memory_context
                 if hasattr(tool, 'run_async'):
                     result = await tool.run_async(call_args, context)
